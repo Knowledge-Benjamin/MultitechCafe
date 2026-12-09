@@ -68,6 +68,12 @@ is present, and the app also supports a hosted Neon PostgreSQL database.
 Application logs are written both to the PowerShell terminal and to
 `multitech_cafe.log` in the project folder. Log files rotate automatically.
 
+The POS menu and Menu & Pricing screens support live text search, category
+filters, and sortable table headings. The orders screen supports search by
+order/customer/item, status and source filters, and sortable columns. During
+database actions, the active button is disabled and the footer shows a
+progress indicator until the operation completes.
+
 ## Customer QR ordering
 
 Keep the POS computer and customers' phones on the same trusted cafe Wi-Fi.

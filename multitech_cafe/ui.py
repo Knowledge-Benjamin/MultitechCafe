@@ -5,6 +5,7 @@ import threading
 import time
 import tkinter as tk
 import webbrowser
+from decimal import Decimal, InvalidOperation
 from tkinter import messagebox, simpledialog, ttk
 
 try:
@@ -33,6 +34,56 @@ COLORS = {
 FONT = "Segoe UI"
 
 
+def _filter_menu_items(items, query="", category="All categories", availability="All items"):
+    needle = query.strip().casefold()
+    filtered = []
+    for item in items:
+        if category != "All categories" and item["category"] != category:
+            continue
+        if availability == "Active" and not item["is_active"]:
+            continue
+        if availability == "Inactive" and item["is_active"]:
+            continue
+        searchable = " ".join(
+            (item["name"], item["category"], item["description"])
+        ).casefold()
+        if needle and needle not in searchable:
+            continue
+        filtered.append(item)
+    return filtered
+
+
+def _filter_orders(orders, query="", status="All statuses", source="All sources"):
+    needle = query.strip().casefold()
+    filtered = []
+    for order in orders:
+        if status != "All statuses" and order["status"].title() != status:
+            continue
+        if source != "All sources" and order["source"].upper() != source:
+            continue
+        searchable = " ".join(
+            str(order.get(field, ""))
+            for field in ("id", "source", "customer_name", "table_label", "items_summary",
+                          "status", "payment_status")
+        ).casefold()
+        if needle and needle not in searchable:
+            continue
+        filtered.append(order)
+    return filtered
+
+
+def _tree_sort_key(value):
+    text = str(value).strip()
+    try:
+        return 0, Decimal(text.replace(",", ""))
+    except InvalidOperation:
+        return 1, text.casefold()
+
+
+def _count_label(count, noun):
+    return "{} {}{}".format(count, noun, "" if count == 1 else "s")
+
+
 def _local_address():
     try:
         addresses = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
@@ -52,6 +103,10 @@ class CafeApp:
         self.settings = settings
         self.user = None
         self._cart = {}
+        self._busy_operations = 0
+        self._menu_items = []
+        self._pos_menu_items = []
+        self._orders = []
         self._status_var = tk.StringVar(value="Ready")
         self._web_server = QRMenuServer(service, settings.web_host, settings.web_port)
         self._configure_window()
@@ -108,6 +163,10 @@ class CafeApp:
         self.password_entry.bind("<Return>", lambda _event: self._login())
         self.login_button = ttk.Button(self.login_frame, text="Sign in", command=self._login)
         self.login_button.pack(fill="x", pady=(18, 10))
+        self.login_status_var = tk.StringVar(value="Ready")
+        ttk.Label(self.login_frame, textvariable=self.login_status_var, style="Muted.TLabel").pack(
+            anchor="w", pady=(0, 4)
+        )
         ttk.Label(
             self.login_frame,
             text="First run? Create the first admin with:\npython -m multitech_cafe create-admin",
@@ -122,10 +181,7 @@ class CafeApp:
         if not username or not password:
             messagebox.showwarning("Sign in", "Enter your username and password.", parent=self.root)
             return
-        self.login_button.configure(state="disabled", text="Signing in…")
-
         def finish(user):
-            self.login_button.configure(state="normal", text="Sign in")
             if user is None:
                 self.password_entry.delete(0, "end")
                 messagebox.showerror("Sign in failed", "Check your username and password.")
@@ -138,10 +194,8 @@ class CafeApp:
             lambda: self.service.authenticate(username, password),
             finish,
             "Checking account…",
-            on_error=lambda message: (
-                self.login_button.configure(state="normal", text="Sign in"),
-                self._show_error(message),
-            ),
+            busy_controls=(self.login_button,),
+            busy_text="Signing in…",
         )
 
     def _show_workspace(self):
@@ -175,6 +229,10 @@ class CafeApp:
         status = ttk.Frame(self.root, padding=(20, 6))
         status.pack(fill="x")
         ttk.Label(status, textvariable=self._status_var, style="Muted.TLabel").pack(side="left")
+        self.progressbar = ttk.Progressbar(status, mode="indeterminate", length=120)
+        if self._busy_operations:
+            self.progressbar.pack(side="right", padx=(12, 0))
+            self.progressbar.start(12)
         ttk.Label(
             status,
             text="+256757534897 / +256764737028  ·  multitechcafe@gmail.com",
@@ -199,6 +257,30 @@ class CafeApp:
         cart_panel = ttk.Frame(tab, style="Card.TFrame", padding=12)
         cart_panel.grid(row=1, column=1, sticky="nsew", padx=(8, 0))
         ttk.Label(menu_panel, text="Menu", style="Heading.TLabel").pack(anchor="w", pady=(0, 8))
+        menu_filters = ttk.Frame(menu_panel, style="Card.TFrame")
+        menu_filters.pack(fill="x", pady=(0, 8))
+        self.pos_menu_search_var = tk.StringVar()
+        self.pos_menu_category_var = tk.StringVar(value="All categories")
+        self.pos_menu_count_var = tk.StringVar(value="0 items")
+        ttk.Label(menu_filters, text="Search").pack(side="left", padx=(0, 6))
+        ttk.Entry(menu_filters, textvariable=self.pos_menu_search_var).pack(
+            side="left", fill="x", expand=True
+        )
+        self.pos_menu_search_var.trace_add("write", lambda *_args: self._apply_pos_menu_filters())
+        self.pos_menu_category = ttk.Combobox(
+            menu_filters,
+            textvariable=self.pos_menu_category_var,
+            values=("All categories",),
+            state="readonly",
+            width=22,
+        )
+        self.pos_menu_category.pack(side="left", padx=(8, 0))
+        ttk.Label(menu_filters, textvariable=self.pos_menu_count_var, style="Muted.TLabel").pack(
+            side="left", padx=(8, 0)
+        )
+        self.pos_menu_category.bind(
+            "<<ComboboxSelected>>", lambda _event: self._apply_pos_menu_filters()
+        )
         self.pos_menu_tree = self._tree(
             menu_panel,
             ("id", "name", "category", "price"),
@@ -237,7 +319,10 @@ class CafeApp:
         ttk.Label(cart_panel, textvariable=self.cart_total_var, style="Heading.TLabel").pack(
             anchor="e", pady=(4, 8)
         )
-        ttk.Button(cart_panel, text="Place POS order", command=self._submit_pos_order).pack(fill="x")
+        self.place_order_button = ttk.Button(
+            cart_panel, text="Place POS order", command=self._submit_pos_order
+        )
+        self.place_order_button.pack(fill="x")
 
     def _build_orders_tab(self):
         tab = ttk.Frame(self.notebook, padding=16)
@@ -248,6 +333,34 @@ class CafeApp:
             text="Move orders from pending to preparing, ready, then completed.",
             style="Muted.TLabel",
         ).pack(anchor="w", pady=(3, 12))
+        filters = ttk.Frame(tab)
+        filters.pack(fill="x", pady=(0, 10))
+        ttk.Label(filters, text="Search").pack(side="left", padx=(0, 6))
+        self.order_search_var = tk.StringVar()
+        ttk.Entry(filters, textvariable=self.order_search_var, width=30).pack(side="left")
+        self.order_count_var = tk.StringVar(value="0 orders")
+        ttk.Label(filters, textvariable=self.order_count_var, style="Muted.TLabel").pack(
+            side="right"
+        )
+        self.order_status_var = tk.StringVar(value="All statuses")
+        ttk.Combobox(
+            filters,
+            textvariable=self.order_status_var,
+            values=("All statuses", "Pending", "Preparing", "Ready", "Completed", "Cancelled"),
+            state="readonly",
+            width=16,
+        ).pack(side="left", padx=(8, 0))
+        self.order_source_var = tk.StringVar(value="All sources")
+        ttk.Combobox(
+            filters,
+            textvariable=self.order_source_var,
+            values=("All sources", "POS", "QR"),
+            state="readonly",
+            width=13,
+        ).pack(side="left", padx=(8, 0))
+        self.order_search_var.trace_add("write", lambda *_args: self._apply_order_filters())
+        self.order_status_var.trace_add("write", lambda *_args: self._apply_order_filters())
+        self.order_source_var.trace_add("write", lambda *_args: self._apply_order_filters())
         self.order_tree = self._tree(
             tab,
             ("id", "created", "source", "customer", "items", "status", "payment", "total"),
@@ -257,23 +370,60 @@ class CafeApp:
         self.order_tree._wrapper.pack(fill="both", expand=True)
         controls = ttk.Frame(tab)
         controls.pack(fill="x", pady=(12, 0))
-        ttk.Button(controls, text="Refresh", command=self._refresh_orders).pack(side="left")
-        ttk.Button(controls, text="Advance status", command=self._advance_selected_order).pack(
-            side="left", padx=8
+        self.refresh_orders_button = ttk.Button(
+            controls, text="Refresh", command=self._refresh_orders
         )
+        self.refresh_orders_button.pack(side="left")
+        self.advance_order_button = ttk.Button(
+            controls, text="Advance status", command=self._advance_selected_order
+        )
+        self.advance_order_button.pack(side="left", padx=8)
         if self.user["role"] in ("admin", "cashier"):
-            ttk.Button(controls, text="Record payment", command=self._record_selected_payment).pack(
-                side="left"
+            self.record_payment_button = ttk.Button(
+                controls, text="Record payment", command=self._record_selected_payment
             )
+            self.record_payment_button.pack(side="left")
 
     def _build_menu_tab(self):
         tab = ttk.Frame(self.notebook, padding=16)
         self.notebook.add(tab, text="Menu & Pricing")
         tab.columnconfigure(0, weight=3)
         tab.columnconfigure(1, weight=2)
-        tab.rowconfigure(1, weight=1)
+        tab.rowconfigure(2, weight=1)
         ttk.Label(tab, text="Menu & pricing", style="Heading.TLabel").grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 12)
+        )
+        filters = ttk.Frame(tab)
+        filters.grid(row=1, column=0, sticky="ew", padx=(0, 10), pady=(0, 8))
+        ttk.Label(filters, text="Search").pack(side="left", padx=(0, 6))
+        self.menu_search_var = tk.StringVar()
+        ttk.Entry(filters, textvariable=self.menu_search_var, width=25).pack(side="left", fill="x", expand=True)
+        self.menu_count_var = tk.StringVar(value="0 items")
+        ttk.Label(filters, textvariable=self.menu_count_var, style="Muted.TLabel").pack(
+            side="right", padx=(8, 0)
+        )
+        self.menu_category_var_filter = tk.StringVar(value="All categories")
+        self.menu_category_filter = ttk.Combobox(
+            filters,
+            textvariable=self.menu_category_var_filter,
+            values=("All categories",),
+            state="readonly",
+            width=19,
+        )
+        self.menu_category_filter.pack(side="left", padx=(8, 0))
+        self.menu_availability_var = tk.StringVar(value="All items")
+        ttk.Combobox(
+            filters,
+            textvariable=self.menu_availability_var,
+            values=("All items", "Active", "Inactive"),
+            state="readonly",
+            width=12,
+        ).pack(side="left", padx=(8, 0))
+        self.menu_search_var.trace_add("write", lambda *_args: self._apply_menu_filters())
+        self.menu_category_var_filter.trace_add("write", lambda *_args: self._apply_menu_filters())
+        self.menu_availability_var.trace_add("write", lambda *_args: self._apply_menu_filters())
+        self.menu_category_filter.bind(
+            "<<ComboboxSelected>>", lambda _event: self._apply_menu_filters()
         )
         self.menu_tree = self._tree(
             tab,
@@ -281,10 +431,10 @@ class CafeApp:
             ("ID", "Item", "Category", "Price (UGX)", "Active"),
             (45, 170, 105, 110, 65),
         )
-        self.menu_tree._wrapper.grid(row=1, column=0, sticky="nsew", padx=(0, 10))
+        self.menu_tree._wrapper.grid(row=2, column=0, sticky="nsew", padx=(0, 10))
         self.menu_tree.bind("<<TreeviewSelect>>", self._select_menu_item)
         form = ttk.Frame(tab, style="Card.TFrame", padding=14)
-        form.grid(row=1, column=1, sticky="nsew")
+        form.grid(row=1, column=1, rowspan=2, sticky="nsew")
         self._menu_item_id = None
         self.menu_name_var = tk.StringVar()
         self.menu_category_var = tk.StringVar(value="General")
@@ -298,16 +448,21 @@ class CafeApp:
         ):
             ttk.Label(form, text=label).pack(anchor="w", pady=(8, 3))
             ttk.Entry(form, textvariable=variable).pack(fill="x")
-        ttk.Button(form, text="Save item and price", command=self._save_menu_item).pack(
-            fill="x", pady=(16, 8)
+        self.save_menu_button = ttk.Button(
+            form, text="Save item and price", command=self._save_menu_item
         )
-        ttk.Button(form, text="Toggle active status", command=self._toggle_menu_item).pack(fill="x")
+        self.save_menu_button.pack(fill="x", pady=(16, 8))
+        self.toggle_menu_button = ttk.Button(
+            form, text="Toggle active status", command=self._toggle_menu_item
+        )
+        self.toggle_menu_button.pack(fill="x")
         ttk.Button(form, text="Clear form", command=self._clear_menu_form).pack(
             fill="x", pady=(8, 0)
         )
-        ttk.Button(tab, text="Refresh menu", command=self._refresh_menu).grid(
-            row=2, column=0, sticky="w", pady=(10, 0)
+        self.refresh_menu_button = ttk.Button(
+            tab, text="Refresh menu", command=self._refresh_menu
         )
+        self.refresh_menu_button.grid(row=3, column=0, sticky="w", pady=(10, 0))
 
     def _build_users_tab(self):
         tab = ttk.Frame(self.notebook, padding=16)
@@ -327,13 +482,18 @@ class CafeApp:
         self.user_tree._wrapper.pack(fill="both", expand=True)
         controls = ttk.Frame(tab)
         controls.pack(fill="x", pady=(12, 0))
-        ttk.Button(controls, text="Add staff account", command=self._add_user_dialog).pack(
-            side="left"
+        self.add_user_button = ttk.Button(
+            controls, text="Add staff account", command=self._add_user_dialog
         )
-        ttk.Button(controls, text="Toggle selected account", command=self._toggle_user).pack(
-            side="left", padx=8
+        self.add_user_button.pack(side="left")
+        self.toggle_user_button = ttk.Button(
+            controls, text="Toggle selected account", command=self._toggle_user
         )
-        ttk.Button(controls, text="Refresh", command=self._refresh_users).pack(side="right")
+        self.toggle_user_button.pack(side="left", padx=8)
+        self.refresh_users_button = ttk.Button(
+            controls, text="Refresh", command=self._refresh_users
+        )
+        self.refresh_users_button.pack(side="right")
         self._refresh_users()
 
     def _build_qr_tab(self):
@@ -366,14 +526,20 @@ class CafeApp:
             wraplength=800,
         ).pack(anchor="w", pady=(14, 0))
 
-    @staticmethod
-    def _tree(parent, columns, headings, widths):
+    def _tree(self, parent, columns, headings, widths):
         wrapper = ttk.Frame(parent)
         wrapper.columnconfigure(0, weight=1)
         wrapper.rowconfigure(0, weight=1)
         tree = ttk.Treeview(wrapper, columns=columns, show="headings", selectmode="browse")
+        tree._heading_labels = dict(zip(columns, headings))
+        tree._sort_column = None
+        tree._sort_descending = False
         for column, heading, width in zip(columns, headings, widths):
-            tree.heading(column, text=heading)
+            tree.heading(
+                column,
+                text=heading,
+                command=lambda selected=column, target=tree: self._sort_tree(target, selected),
+            )
             tree.column(column, width=width, minwidth=40, anchor="w")
         scrollbar = ttk.Scrollbar(wrapper, orient="vertical", command=tree.yview)
         tree.configure(yscrollcommand=scrollbar.set)
@@ -387,17 +553,114 @@ class CafeApp:
             tree.delete(child)
         for row in rows:
             tree.insert("", "end", values=row)
+        if tree._sort_column is not None:
+            self._sort_tree(tree, tree._sort_column, toggle=False)
+
+    def _sort_tree(self, tree, column, toggle=True):
+        if toggle:
+            if tree._sort_column == column:
+                tree._sort_descending = not tree._sort_descending
+            else:
+                tree._sort_column = column
+                tree._sort_descending = False
+        reverse = tree._sort_descending
+        children = list(tree.get_children(""))
+        children.sort(key=lambda iid: _tree_sort_key(tree.set(iid, column)), reverse=reverse)
+        for index, iid in enumerate(children):
+            tree.move(iid, "", index)
+        for heading_column, label in tree._heading_labels.items():
+            marker = (" ↓" if reverse else " ↑") if heading_column == column else ""
+            tree.heading(heading_column, text=label + marker)
+
+    @staticmethod
+    def _category_values(items):
+        return ("All categories",) + tuple(sorted({item["category"] for item in items}, key=str.casefold))
+
+    def _apply_pos_menu_filters(self):
+        if self.pos_menu_tree is None:
+            return
+        category = self.pos_menu_category_var.get()
+        items = _filter_menu_items(
+            self._pos_menu_items,
+            self.pos_menu_search_var.get(),
+            category,
+            "Active",
+        )
+        self.pos_menu_count_var.set(_count_label(len(items), "item"))
+        self._populate_tree(
+            self.pos_menu_tree,
+            [
+                (item["id"], item["name"], item["category"], "{:,}".format(item["unit_price"]))
+                for item in items
+            ],
+        )
+
+    def _apply_menu_filters(self):
+        if self.menu_tree is None:
+            return
+        items = _filter_menu_items(
+            self._menu_items,
+            self.menu_search_var.get(),
+            self.menu_category_var_filter.get(),
+            self.menu_availability_var.get(),
+        )
+        self.menu_count_var.set(_count_label(len(items), "item"))
+        self._populate_tree(
+            self.menu_tree,
+            [
+                (
+                    item["id"],
+                    item["name"],
+                    item["category"],
+                    "{:,}".format(item["unit_price"]),
+                    "Yes" if item["is_active"] else "No",
+                )
+                for item in items
+            ],
+        )
+
+    def _apply_order_filters(self):
+        if self.order_tree is None:
+            return
+        orders = _filter_orders(
+            self._orders,
+            self.order_search_var.get(),
+            self.order_status_var.get(),
+            self.order_source_var.get(),
+        )
+        self.order_count_var.set(_count_label(len(orders), "order"))
+        rows = []
+        for order in orders:
+            stamp = order["created_at"].astimezone().strftime("%Y-%m-%d %H:%M")
+            customer = " · ".join(
+                part for part in (order["customer_name"], order["table_label"]) if part
+            )
+            rows.append(
+                (
+                    order["id"],
+                    stamp,
+                    order["source"].upper(),
+                    customer or "—",
+                    order["items_summary"],
+                    order["status"].title(),
+                    order["payment_status"].title(),
+                    "{:,}".format(order["total"]),
+                )
+            )
+        self._populate_tree(self.order_tree, rows)
 
     def _refresh_pos_menu(self):
+        def populate(items):
+            self._pos_menu_items = items
+            values = self._category_values(items)
+            self.pos_menu_category.configure(values=values)
+            if self.pos_menu_category_var.get() not in values:
+                self.pos_menu_category_var.set("All categories")
+            self._apply_pos_menu_filters()
+
         self._run_async(
             self.service.list_menu_items,
-            lambda items: self._populate_tree(
-                self.pos_menu_tree,
-                [
-                    (item["id"], item["name"], item["category"], "{:,}".format(item["unit_price"]))
-                    for item in items
-                ],
-            ),
+            populate,
             "Loading menu…",
         )
 
@@ -461,6 +724,8 @@ class CafeApp:
             lambda: self.service.create_order(lines, "pos", name, table),
             done,
             "Submitting order…",
+            busy_controls=(self.place_order_button,),
+            busy_text="Placing order…",
         )
 
     def _refresh_orders(self):
@@ -468,27 +733,16 @@ class CafeApp:
             return
 
         def populate(orders):
-            rows = []
-            for order in orders:
-                stamp = order["created_at"].astimezone().strftime("%b %d, %H:%M")
-                customer = " · ".join(
-                    part for part in (order["customer_name"], order["table_label"]) if part
-                )
-                rows.append(
-                    (
-                        order["id"],
-                        stamp,
-                        order["source"].upper(),
-                        customer or "—",
-                        order["items_summary"],
-                        order["status"].title(),
-                        order["payment_status"].title(),
-                        "{:,}".format(order["total"]),
-                    )
-                )
-            self._populate_tree(self.order_tree, rows)
+            self._orders = orders
+            self._apply_order_filters()
 
-        self._run_async(lambda: self.service.list_orders(), populate, "Refreshing orders…")
+        self._run_async(
+            lambda: self.service.list_orders(),
+            populate,
+            "Refreshing orders…",
+            busy_controls=(self.refresh_orders_button,),
+            busy_text="Loading…",
+        )
 
     def _advance_selected_order(self):
         order_id, status = self._selected_order()
@@ -504,6 +758,8 @@ class CafeApp:
                 self._set_status("Order #{} is {}.".format(order_id, new_status)),
             ),
             "Updating order…",
+            busy_controls=(self.advance_order_button,),
+            busy_text="Updating…",
         )
 
     def _record_selected_payment(self):
@@ -536,6 +792,8 @@ class CafeApp:
             lambda: self.service.record_payment(order_id, method, self.user),
             done,
             "Recording payment…",
+            busy_controls=(self.record_payment_button,),
+            busy_text="Recording…",
         )
 
     def _selected_order(self):
@@ -548,35 +806,29 @@ class CafeApp:
 
     def _refresh_menu(self):
         def populate(items):
-            self._populate_tree(
-                self.menu_tree,
-                [
-                    (
-                        item["id"],
-                        item["name"],
-                        item["category"],
-                        "{:,}".format(item["unit_price"]),
-                        "Yes" if item["is_active"] else "No",
-                    )
-                    for item in items
-                ],
-            )
+            self._menu_items = items
+            values = self._category_values(items)
+            self.menu_category_filter.configure(values=values)
+            if self.menu_category_var_filter.get() not in values:
+                self.menu_category_var_filter.set("All categories")
+            self._apply_menu_filters()
 
-        self._run_async(lambda: self.service.list_menu_items(active_only=False), populate, "Loading menu…")
+        self._run_async(
+            lambda: self.service.list_menu_items(active_only=False),
+            populate,
+            "Loading menu…",
+            busy_controls=(self.refresh_menu_button,),
+            busy_text="Loading…",
+        )
 
     def _select_menu_item(self, _event):
         selected = self.menu_tree.selection()
         if not selected:
             return
         item_id = int(self.menu_tree.item(selected[0], "values")[0])
-        self._run_async(
-            lambda: next(
-                item for item in self.service.list_menu_items(active_only=False)
-                if item["id"] == item_id
-            ),
-            self._fill_menu_form,
-            "Loading item…",
-        )
+        item = next((item for item in self._menu_items if item["id"] == item_id), None)
+        if item is not None:
+            self._fill_menu_form(item)
 
     def _fill_menu_form(self, item):
         self._menu_item_id = item["id"]
@@ -605,6 +857,8 @@ class CafeApp:
             lambda: self.service.save_menu_item(*values),
             lambda _item_id: (self._refresh_menu(), self._refresh_pos_menu(), self._set_status("Menu item saved.")),
             "Saving menu item…",
+            busy_controls=(self.save_menu_button,),
+            busy_text="Saving…",
         )
 
     def _toggle_menu_item(self):
@@ -618,6 +872,8 @@ class CafeApp:
             lambda: self._set_menu_item_active(item_id, current_active),
             lambda _result: (self._refresh_menu(), self._refresh_pos_menu()),
             "Updating menu item…",
+            busy_controls=(self.toggle_menu_button,),
+            busy_text="Updating…",
         )
 
     def _set_menu_item_active(self, item_id, currently_active):
@@ -648,6 +904,8 @@ class CafeApp:
                 ],
             ),
             "Loading staff…",
+            busy_controls=(self.refresh_users_button,),
+            busy_text="Loading…",
         )
 
     def _add_user_dialog(self):
@@ -678,17 +936,20 @@ class CafeApp:
                     parent=dialog,
                 )
                 return
-            dialog.destroy()
             self._run_async(
                 lambda: self.service.create_user(*user_values),
-                lambda _user: self._refresh_users(),
+                lambda _user: (dialog.destroy(), self._refresh_users()),
                 "Creating staff account…",
+                busy_controls=(save_button, cancel_button),
+                busy_text="Creating…",
             )
 
         buttons = ttk.Frame(frame)
         buttons.pack(fill="x", pady=(16, 0))
-        ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="right")
-        ttk.Button(buttons, text="Create account", command=save).pack(side="right", padx=(0, 8))
+        cancel_button = ttk.Button(buttons, text="Cancel", command=dialog.destroy)
+        cancel_button.pack(side="right")
+        save_button = ttk.Button(buttons, text="Create account", command=save)
+        save_button.pack(side="right", padx=(0, 8))
         dialog.bind("<Return>", lambda _event: save())
 
     def _toggle_user(self):
@@ -708,6 +969,8 @@ class CafeApp:
             lambda: self.service.set_user_active(int(user_id), new_active, self.user["id"]),
             lambda _result: self._refresh_users(),
             "Updating staff account…",
+            busy_controls=(self.toggle_user_button,),
+            busy_text="Updating…",
         )
 
     def _copy_menu_url(self):
@@ -734,11 +997,59 @@ class CafeApp:
 
     def _set_status(self, message):
         self._status_var.set(message)
+        if hasattr(self, "login_status_var") and not hasattr(self, "progressbar"):
+            self.login_status_var.set(message)
 
-    def _run_async(self, work, on_success, status, on_error=None):
+    def _run_async(
+        self,
+        work,
+        on_success,
+        status,
+        on_error=None,
+        busy_controls=(),
+        busy_text="Working…",
+    ):
+        for control in busy_controls:
+            if getattr(control, "_pos_operation_busy", False):
+                logger.info("Ignored duplicate click while busy: %s", status)
+                return
+
+        control_states = []
+        for control in busy_controls:
+            control_states.append(
+                (control, control.cget("state"), control.cget("text"))
+            )
+            control._pos_operation_busy = True
+            control.configure(state="disabled", text=busy_text)
+
+        start_progress = self._busy_operations == 0
+        self._busy_operations += 1
+        self.root.configure(cursor="watch")
         self._set_status(status)
+        if hasattr(self, "progressbar") and start_progress:
+            self.progressbar.pack(side="right", padx=(12, 0))
+            self.progressbar.start(12)
         started_at = time.monotonic()
         logger.info("Started UI operation: %s", status)
+
+        def finish_operation():
+            for control, previous_state, previous_text in control_states:
+                try:
+                    control.configure(state=previous_state, text=previous_text)
+                    control._pos_operation_busy = False
+                except tk.TclError:
+                    logger.debug("Busy control was closed before operation finished.")
+            self._busy_operations = max(0, self._busy_operations - 1)
+            if self._busy_operations == 0:
+                try:
+                    self.root.configure(cursor="")
+                except tk.TclError:
+                    pass
+                if hasattr(self, "progressbar"):
+                    self.progressbar.stop()
+                    self.progressbar.pack_forget()
+                if self._status_var.get() == status:
+                    self._set_status("Ready")
 
         def worker():
             try:
@@ -749,15 +1060,31 @@ class CafeApp:
                     "The operation could not be completed. See the terminal and "
                     "multitech_cafe.log for details."
                 )
-                deliver_error = on_error or self._show_error
-                self.root.after(0, lambda error_message=message: deliver_error(error_message))
+                def deliver_failure(error_message=message):
+                    finish_operation()
+                    deliver_error = on_error or self._show_error
+                    deliver_error(error_message)
+
+                self.root.after(0, deliver_failure)
                 return
             logger.info(
                 "Completed UI operation: %s (%.2f seconds).",
                 status,
                 time.monotonic() - started_at,
             )
-            self.root.after(0, lambda: on_success(result))
+
+            def deliver_success():
+                finish_operation()
+                try:
+                    on_success(result)
+                except Exception:
+                    logger.exception("UI completion callback failed: %s", status)
+                    self._show_error(
+                        "The operation finished, but the screen could not update. "
+                        "See the terminal and multitech_cafe.log for details."
+                    )
+
+            self.root.after(0, deliver_success)
 
         threading.Thread(target=worker, daemon=True).start()
 
