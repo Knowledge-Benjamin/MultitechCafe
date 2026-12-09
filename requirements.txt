@@ -1,0 +1,2 @@
+psycopg2-binary>=2.9,<3
+qrcode[pil]>=7.4,<9
