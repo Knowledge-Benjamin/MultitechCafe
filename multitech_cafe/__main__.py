@@ -4,11 +4,33 @@ import logging
 import sys
 import tkinter as tk
 from tkinter import messagebox
+from logging.handlers import RotatingFileHandler
 
 from .config import Settings
 from .database import PostgresDatabase
 from .service import CafeService
 from .ui import CafeApp
+
+
+def _configure_logging():
+    formatter = logging.Formatter(
+        "%(asctime)s %(levelname)-8s %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setFormatter(formatter)
+    file_handler = RotatingFileHandler(
+        "multitech_cafe.log",
+        maxBytes=2_000_000,
+        backupCount=3,
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(formatter)
+    logging.basicConfig(
+        level=logging.INFO,
+        handlers=(console_handler, file_handler),
+        force=True,
+    )
 
 
 def _create_first_admin(service):
@@ -35,17 +57,23 @@ def main():
         help="Create the first admin, check the database connection, or launch the POS.",
     )
     args = parser.parse_args()
-    logging.basicConfig(
-        filename="multitech_cafe.log",
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    _configure_logging()
+    logger = logging.getLogger(__name__)
     settings = Settings.from_environment()
+    logger.info(
+        "Starting Multitech Cafe POS; database mode: %s.",
+        "Neon PostgreSQL" if settings.database_url else "local PostgreSQL",
+    )
     database = PostgresDatabase(settings)
     service = CafeService(database)
     try:
         if args.command == "check-db":
             database_name, database_user = database.check_connection()
+            logger.info(
+                "Database connection verified (database=%s, user=%s).",
+                database_name,
+                database_user,
+            )
             print(
                 "Connected to PostgreSQL database '{}' as '{}'.".format(
                     database_name, database_user
@@ -55,6 +83,7 @@ def main():
         database.initialize_schema()
         if args.command == "create-admin":
             _create_first_admin(service)
+            logger.info("First admin account created.")
             return 0
     except Exception as exc:
         logging.exception("Application startup failed.")
@@ -79,6 +108,7 @@ def main():
     root = tk.Tk()
     try:
         CafeApp(root, service, settings)
+        logger.info("POS window started.")
         root.mainloop()
     except Exception as exc:
         logging.exception("The POS could not start.")

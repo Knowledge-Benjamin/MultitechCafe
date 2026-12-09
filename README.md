@@ -59,6 +59,15 @@ is present, and the app also supports a hosted Neon PostgreSQL database.
    The application creates its tables automatically. Admins can create
    cashier and kitchen accounts in **Staff & Access**.
 
+   On first startup, the app adds an editable starter menu of more than 100
+   sample items and UGX prices across breakfast, brunch, lunch, dinner, local
+   dishes, pizza, drinks, smoothies, desserts, and more. Existing menu items
+   and their prices are preserved; review the sample items and adjust prices
+   and availability in **Menu & Pricing** before serving customers.
+
+Application logs are written both to the PowerShell terminal and to
+`multitech_cafe.log` in the project folder. Log files rotate automatically.
+
 ## Customer QR ordering
 
 Keep the POS computer and customers' phones on the same trusted cafe Wi-Fi.

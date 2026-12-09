@@ -31,7 +31,7 @@ class PostgresDatabaseTests(unittest.TestCase):
         ) as connect:
             self.assertEqual(database.check_connection(), ("neondb", "neondb_owner"))
 
-        connect.assert_called_once_with(database_url, connect_timeout=5)
+        connect.assert_called_once_with(database_url, connect_timeout=30)
         connection.commit.assert_called_once_with()
 
 

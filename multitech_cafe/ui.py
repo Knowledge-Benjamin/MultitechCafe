@@ -2,6 +2,7 @@ import ipaddress
 import logging
 import socket
 import threading
+import time
 import tkinter as tk
 import webbrowser
 from tkinter import messagebox, simpledialog, ttk
@@ -736,19 +737,26 @@ class CafeApp:
 
     def _run_async(self, work, on_success, status, on_error=None):
         self._set_status(status)
+        started_at = time.monotonic()
+        logger.info("Started UI operation: %s", status)
 
         def worker():
             try:
                 result = work()
             except Exception as exc:
-                logger.exception("POS operation failed.")
+                logger.exception("UI operation failed: %s", status)
                 message = str(exc) if isinstance(exc, ValueError) else (
-                    "The operation could not be completed. Check the PostgreSQL connection "
-                    "and application log."
+                    "The operation could not be completed. See the terminal and "
+                    "multitech_cafe.log for details."
                 )
                 deliver_error = on_error or self._show_error
                 self.root.after(0, lambda error_message=message: deliver_error(error_message))
                 return
+            logger.info(
+                "Completed UI operation: %s (%.2f seconds).",
+                status,
+                time.monotonic() - started_at,
+            )
             self.root.after(0, lambda: on_success(result))
 
         threading.Thread(target=worker, daemon=True).start()

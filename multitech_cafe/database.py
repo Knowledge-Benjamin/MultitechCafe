@@ -3,7 +3,7 @@ from contextlib import contextmanager
 
 try:
     import psycopg2
-    from psycopg2.extras import RealDictCursor
+    from psycopg2.extras import RealDictCursor, execute_values
 except ImportError as exc:
     raise RuntimeError(
         "PostgreSQL support is missing. Install the project requirements with "
@@ -11,8 +11,10 @@ except ImportError as exc:
     ) from exc
 
 from .config import Settings
+from .seed_menu import STARTER_MENU
 
 logger = logging.getLogger(__name__)
+CONNECTION_TIMEOUT_SECONDS = 30
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS staff_users (
@@ -31,6 +33,7 @@ CREATE TABLE IF NOT EXISTS menu_items (
     description TEXT NOT NULL DEFAULT '',
     unit_price BIGINT NOT NULL CHECK (unit_price >= 0),
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    seed_key TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -74,24 +77,26 @@ class PostgresDatabase:
     def __init__(self, settings: Settings):
         self._settings = settings
 
+    def _connect(self):
+        if self._settings.database_url:
+            return psycopg2.connect(
+                self._settings.database_url,
+                connect_timeout=CONNECTION_TIMEOUT_SECONDS,
+            )
+        return psycopg2.connect(
+            host=self._settings.database_host,
+            port=self._settings.database_port,
+            dbname=self._settings.database_name,
+            user=self._settings.database_user,
+            password=self._settings.database_password,
+            connect_timeout=CONNECTION_TIMEOUT_SECONDS,
+        )
+
     @contextmanager
     def transaction(self):
         connection = None
         try:
-            if self._settings.database_url:
-                connection = psycopg2.connect(
-                    self._settings.database_url,
-                    connect_timeout=5,
-                )
-            else:
-                connection = psycopg2.connect(
-                    host=self._settings.database_host,
-                    port=self._settings.database_port,
-                    dbname=self._settings.database_name,
-                    user=self._settings.database_user,
-                    password=self._settings.database_password,
-                    connect_timeout=5,
-                )
+            connection = self._connect()
             yield connection
             connection.commit()
         except Exception:
@@ -107,7 +112,44 @@ class PostgresDatabase:
         with self.transaction() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(SCHEMA_SQL)
-        logger.info("PostgreSQL schema is ready.")
+                cursor.execute(
+                    "ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS seed_key TEXT"
+                )
+                cursor.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS menu_items_seed_key_idx "
+                    "ON menu_items (seed_key) WHERE seed_key IS NOT NULL"
+                )
+                rows = [
+                    (
+                        "multitech-starter-{}".format(index + 1),
+                        name,
+                        category,
+                        description,
+                        price,
+                        True,
+                    )
+                    for index, (category, name, description, price) in enumerate(STARTER_MENU)
+                ]
+                execute_values(
+                    cursor,
+                    "INSERT INTO menu_items "
+                    "(seed_key, name, category, description, unit_price, is_active) "
+                    "SELECT seed.seed_key, seed.name, seed.category, seed.description, "
+                    "seed.unit_price, seed.is_active "
+                    "FROM (VALUES %s) AS seed "
+                    "(seed_key, name, category, description, unit_price, is_active) "
+                    "WHERE NOT EXISTS (SELECT 1 FROM menu_items existing "
+                    "WHERE LOWER(existing.name) = LOWER(seed.name)) "
+                    "ON CONFLICT DO NOTHING",
+                    rows,
+                )
+                inserted_count = cursor.rowcount
+        logger.info(
+            "PostgreSQL schema ready; inserted %d starter menu items "
+            "(%d catalog items available).",
+            inserted_count,
+            len(STARTER_MENU),
+        )
 
     def check_connection(self):
         with self.transaction() as connection:
