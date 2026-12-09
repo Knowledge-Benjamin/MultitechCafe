@@ -42,6 +42,13 @@ class QRMenuServerTests(unittest.TestCase):
             page = response.read().decode("utf-8")
         self.assertIn("Coffee &amp; Tea", page)
         self.assertIn("&lt;hot&gt;", page)
+        self.assertIn('name="viewport"', page)
+        self.assertIn("@media (max-width: 620px)", page)
+        self.assertIn("id='menu-search'", page)
+        self.assertIn("id='category-filter'", page)
+        self.assertIn("<svg viewBox='0 0 640 300'", page)
+        self.assertIn("data-step='1'", page)
+        self.assertIn("id='cart-summary'", page)
 
         payload = urlencode(
             {

@@ -77,10 +77,27 @@ progress indicator until the operation completes.
 ## Customer QR ordering
 
 Keep the POS computer and customers' phones on the same trusted cafe Wi-Fi.
-Allow Python through Windows Firewall for **private networks** when prompted.
-The admin app displays a QR code and menu URL. If the computer's Wi-Fi address
-changes, set `CAFE_PUBLIC_MENU_URL` in `.env` to the new stable address, then
-print the displayed QR code again. Customers can browse the menu and send
+The admin app selects the computer's active network address for its QR code
+(instead of a link-local address) and displays the menu URL. Restart the app
+after switching Wi-Fi/hotspots so it can refresh that address. If the
+computer's Wi-Fi address changes, set `CAFE_PUBLIC_MENU_URL` in `.env` to the
+new stable address, then print the displayed QR code again. The customer page
+is responsive for phones and includes locally generated, category-themed
+vector illustrations; it does not fetch third-party images.
+
+Windows Firewall can block incoming connections when a hotspot network is
+classified as **Public**. If the phone still cannot open the menu after using
+the updated QR code, an administrator can add a rule scoped to the hotspot
+subnet (replace the example subnet if it changes):
+
+```powershell
+New-NetFirewallRule -DisplayName 'Multitech Cafe QR Menu (Hotspot)' `
+  -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8765 `
+  -RemoteAddress 192.168.43.0/24 -Profile Public
+```
+
+This permits access only from devices on that hotspot subnet. Do not expose
+port 8765 to the public internet. Customers can browse the menu and send
 orders to the shared kitchen queue; staff record payment at the counter.
 
 This initial QR server uses plain HTTP and is intended only for the cafe's

@@ -86,11 +86,26 @@ def _count_label(count, noun):
 
 def _local_address():
     try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("1.1.1.1", 53))
+            address = probe.getsockname()[0]
+        ip = ipaddress.ip_address(address)
+        if ip.is_private and not ip.is_loopback and not ip.is_link_local:
+            logger.info("Selected QR menu address from active network route: %s", address)
+            return address
+    except OSError:
+        logger.debug("Could not determine the active network route for the QR menu.")
+
+    try:
         addresses = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
         for result in addresses:
-            address = result[4][0]
-            if ipaddress.ip_address(address).is_private and not address.startswith("127."):
-                return address
+            address = ipaddress.ip_address(result[4][0])
+            if address.is_private and not address.is_loopback and not address.is_link_local:
+                logger.warning(
+                    "Using fallback QR menu address %s; verify it is reachable from customer devices.",
+                    address,
+                )
+                return str(address)
     except OSError:
         logger.exception("Could not detect a local network address.")
     return "127.0.0.1"
@@ -521,7 +536,9 @@ class CafeApp:
         ttk.Label(
             tab,
             text="Phones must be connected to the cafe Wi-Fi. Windows Firewall may need to allow "
-                 "Python on the private network. For a public-facing service, use a secured host.",
+                 "TCP port 8765 on the hotspot network. A Public hotspot profile can block incoming "
+                 "connections; keep any firewall exception limited to this hotspot. Never expose "
+                 "the menu server directly to the public internet.",
             style="Muted.TLabel",
             wraplength=800,
         ).pack(anchor="w", pady=(14, 0))
