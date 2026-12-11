@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import re
 import secrets
 from collections import Counter
 
@@ -162,12 +163,44 @@ class CafeService:
                 return row[0]
 
     def create_order(self, lines, source, customer_name="", table_label=""):
+        return self._create_order(lines, source, customer_name, table_label)[0]
+
+    def create_customer_order(
+        self, lines, customer_name="", table_label="", request_key=""
+    ):
+        if not isinstance(request_key, str) or not re.fullmatch(
+            r"[A-Za-z0-9_-]{32,64}", request_key
+        ):
+            raise ValueError("Refresh the menu and submit your order again.")
+        return self._create_order(
+            lines, "qr", customer_name, table_label, request_key=request_key
+        )
+
+    def _create_order(
+        self, lines, source, customer_name="", table_label="", request_key=None
+    ):
         if source not in ("pos", "qr"):
             raise ValueError("Order source must be POS or QR.")
         quantities = self.normalize_cart(lines)
         ids = list(quantities)
+        tracking_token = request_key or (
+            secrets.token_urlsafe(32) if source == "qr" else None
+        )
+        tracking_token_hash = (
+            hashlib.sha256(tracking_token.encode("ascii")).hexdigest()
+            if tracking_token
+            else None
+        )
         with self._database.transaction() as connection:
             with connection.cursor() as cursor:
+                if request_key:
+                    cursor.execute(
+                        "SELECT id FROM cafe_orders WHERE tracking_token_hash = %s",
+                        (tracking_token_hash,),
+                    )
+                    existing = cursor.fetchone()
+                    if existing is not None:
+                        return existing[0], tracking_token
                 cursor.execute(
                     "SELECT id, name, unit_price FROM menu_items "
                     "WHERE id = ANY(%s) AND is_active = TRUE FOR SHARE",
@@ -177,11 +210,29 @@ class CafeService:
                 if set(items) != set(ids):
                     raise ValueError("One or more selected items are no longer available.")
                 cursor.execute(
-                    "INSERT INTO cafe_orders (source, customer_name, table_label) "
-                    "VALUES (%s, %s, %s) RETURNING id",
-                    (source, customer_name.strip()[:120], table_label.strip()[:40]),
+                    "INSERT INTO cafe_orders "
+                    "(source, customer_name, table_label, tracking_token_hash) "
+                    "VALUES (%s, %s, %s, %s) "
+                    "ON CONFLICT (tracking_token_hash) DO NOTHING "
+                    "RETURNING id",
+                    (
+                        source,
+                        customer_name.strip()[:120],
+                        table_label.strip()[:40],
+                        tracking_token_hash,
+                    ),
                 )
-                order_id = cursor.fetchone()[0]
+                inserted = cursor.fetchone()
+                if inserted is None:
+                    cursor.execute(
+                        "SELECT id FROM cafe_orders WHERE tracking_token_hash = %s",
+                        (tracking_token_hash,),
+                    )
+                    existing = cursor.fetchone()
+                    if existing is None:
+                        raise RuntimeError("The order submission could not be confirmed.")
+                    return existing[0], tracking_token
+                order_id = inserted[0]
                 for item_id, quantity in quantities.items():
                     name, unit_price = items[item_id]
                     cursor.execute(
@@ -190,7 +241,28 @@ class CafeService:
                         "VALUES (%s, %s, %s, %s, %s)",
                         (order_id, item_id, name, quantity, unit_price),
                     )
-        return order_id
+        return order_id, tracking_token
+
+    def get_customer_order(self, order_id, tracking_token):
+        if not isinstance(tracking_token, str) or not re.fullmatch(
+            r"[A-Za-z0-9_-]{32,64}", tracking_token
+        ):
+            return None
+        token_hash = hashlib.sha256(tracking_token.encode("ascii")).hexdigest()
+        return self._database.fetch_one(
+            """
+            SELECT o.id, o.status, o.payment_status, o.customer_name, o.table_label,
+                   o.created_at,
+                   COALESCE(SUM(i.quantity * i.unit_price), 0) AS total,
+                   COALESCE(STRING_AGG(i.quantity || ' x ' || i.item_name, ', '
+                                      ORDER BY i.item_name), '') AS items_summary
+            FROM cafe_orders o
+            LEFT JOIN order_items i ON i.order_id = o.id
+            WHERE o.id = %s AND o.tracking_token_hash = %s
+            GROUP BY o.id
+            """,
+            (order_id, token_hash),
+        )
 
     def list_orders(self, limit=100):
         return self._database.fetch_all(
@@ -209,7 +281,35 @@ class CafeService:
             (max(1, min(int(limit), 500)),),
         )
 
-    def advance_order(self, order_id: int, role: str):
+    @staticmethod
+    def _validate_staff_user(staff_user, allowed_roles, action):
+        if (
+            not isinstance(staff_user, dict)
+            or staff_user.get("role") not in allowed_roles
+            or not isinstance(staff_user.get("id"), int)
+            or isinstance(staff_user.get("id"), bool)
+        ):
+            raise ValueError("Your account is not authorized to {}.".format(action))
+
+    @classmethod
+    def _require_active_staff(cls, cursor, staff_user, allowed_roles, action):
+        cls._validate_staff_user(staff_user, allowed_roles, action)
+        cursor.execute(
+            "SELECT role, is_active FROM staff_users WHERE id = %s FOR SHARE",
+            (staff_user["id"],),
+        )
+        stored_staff = cursor.fetchone()
+        if (
+            stored_staff is None
+            or not stored_staff[1]
+            or stored_staff[0] not in allowed_roles
+            or stored_staff[0] != staff_user["role"]
+        ):
+            raise ValueError("Your active staff account cannot {}.".format(action))
+
+    def advance_order(self, order_id: int, staff_user):
+        self._validate_staff_user(staff_user, ROLES, "advance orders")
+        role = staff_user.get("role") if isinstance(staff_user, dict) else None
         allowed = {
             "kitchen": {"pending": "preparing", "preparing": "ready"},
             "cashier": {"pending": "preparing", "preparing": "ready", "ready": "completed"},
@@ -217,6 +317,9 @@ class CafeService:
         }
         with self._database.transaction() as connection:
             with connection.cursor() as cursor:
+                self._require_active_staff(
+                    cursor, staff_user, ROLES, "advance orders"
+                )
                 cursor.execute(
                     "SELECT status, payment_status FROM cafe_orders WHERE id = %s FOR UPDATE",
                     (order_id,),
@@ -235,13 +338,50 @@ class CafeService:
                 )
         return next_status
 
-    def record_payment(self, order_id: int, method: str, staff_user):
-        if staff_user.get("role") not in ("admin", "cashier"):
-            raise ValueError("Only admin or cashier staff can record payments.")
-        if method not in PAYMENT_METHODS:
-            raise ValueError("Choose cash, card, or other.")
+    def cancel_order(self, order_id: int, staff_user):
+        allowed_roles = ("admin", "cashier")
+        self._validate_staff_user(staff_user, allowed_roles, "cancel orders")
         with self._database.transaction() as connection:
             with connection.cursor() as cursor:
+                self._require_active_staff(
+                    cursor, staff_user, allowed_roles, "cancel orders"
+                )
+                cursor.execute(
+                    "SELECT status, payment_status FROM cafe_orders WHERE id = %s FOR UPDATE",
+                    (order_id,),
+                )
+                order = cursor.fetchone()
+                if order is None:
+                    raise ValueError("That order no longer exists.")
+                if order[0] in ("completed", "cancelled"):
+                    raise ValueError("A completed or cancelled order cannot be cancelled.")
+                if order[1] == "paid":
+                    raise ValueError(
+                        "A paid order cannot be cancelled here. Follow the cafe's refund process."
+                    )
+                cursor.execute(
+                    "UPDATE cafe_orders SET status = 'cancelled' WHERE id = %s",
+                    (order_id,),
+                )
+
+    def record_payment(self, order_id: int, method: str, staff_user):
+        if not isinstance(staff_user, dict) or staff_user.get("role") not in (
+            "admin",
+            "cashier",
+        ):
+            raise ValueError("Only admin or cashier staff can record payments.")
+        if not isinstance(staff_user.get("id"), int) or isinstance(
+            staff_user.get("id"), bool
+        ):
+            raise ValueError("Sign in again before recording a payment.")
+        if not isinstance(method, str) or method.strip().lower() not in PAYMENT_METHODS:
+            raise ValueError("Choose cash, card, or other.")
+        method = method.strip().lower()
+        with self._database.transaction() as connection:
+            with connection.cursor() as cursor:
+                self._require_active_staff(
+                    cursor, staff_user, ("admin", "cashier"), "record payments"
+                )
                 cursor.execute(
                     "SELECT status, payment_status FROM cafe_orders WHERE id = %s FOR UPDATE",
                     (order_id,),

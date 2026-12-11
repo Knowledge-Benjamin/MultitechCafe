@@ -9,9 +9,16 @@ QR menu and submit orders over the cafe's local Wi-Fi.
 - Staff sign-in with admin, cashier, and kitchen roles.
 - Menu and UGX pricing management.
 - POS order entry and customer QR ordering.
-- Kitchen order states: pending, preparing, ready, completed.
+- Kitchen order states: pending, preparing, ready, completed, and cancelled,
+  with role-aware progress and next-step guidance in the staff app.
+- Active admins and cashiers can cancel unpaid, unfinished orders. Paid orders
+  cannot be cancelled in-app because refunds are not processed or tracked.
 - Manual cash/card/other payment recording. The app does not process payments
   or collect/store card details.
+- Private customer order tracking links with automatic status refresh; payment
+  is shown as confirmed only after authorized staff record receipt.
+- Retry-safe QR order submission so a repeated form post cannot create a
+  duplicate order.
 - PostgreSQL storage for staff, menu, orders, and payments.
 
 ## Setup on Windows
@@ -99,6 +106,12 @@ New-NetFirewallRule -DisplayName 'Multitech Cafe QR Menu (Hotspot)' `
 This permits access only from devices on that hotspot subnet. Do not expose
 port 8765 to the public internet. Customers can browse the menu and send
 orders to the shared kitchen queue; staff record payment at the counter.
+
+Customers receive a private tracking link after submitting an order. It shows
+the current kitchen step, order items and total, and whether staff have
+recorded payment; active orders refresh automatically. The link acts like a
+password, so customers should keep it private. Customers still pay cafe staff
+at the counter: the app does not accept or verify card/mobile-money payments.
 
 This initial QR server uses plain HTTP and is intended only for the cafe's
 trusted local network. Do not expose port 8765 to the public internet.

@@ -2,8 +2,10 @@ import unittest
 
 from multitech_cafe.ui import (
     _count_label,
+    _can_cancel_order,
     _filter_menu_items,
     _filter_orders,
+    _order_progress,
     _tree_sort_key,
 )
 
@@ -76,6 +78,31 @@ class UIFilterTests(unittest.TestCase):
     def test_result_counts_use_correct_singular_form(self):
         self.assertEqual(_count_label(1, "item"), "1 item")
         self.assertEqual(_count_label(3, "order"), "3 orders")
+
+    def test_order_progress_explains_next_step_and_role_handoff(self):
+        self.assertEqual(
+            _order_progress("Preparing", "kitchen"),
+            ("Step 2 of 4 · Preparing — next: Ready", 2, "Move to Ready", True),
+        )
+        self.assertEqual(
+            _order_progress("Ready", "kitchen"),
+            (
+                "Step 3 of 4 · Ready — next: Completion (cashier/admin)",
+                3,
+                "Waiting for cashier/admin",
+                False,
+            ),
+        )
+        self.assertEqual(
+            _order_progress("Completed", "cashier"),
+            ("Step 4 of 4 · Completed", 4, "Order completed", False),
+        )
+
+    def test_only_staff_can_cancel_unpaid_open_orders(self):
+        self.assertTrue(_can_cancel_order("Preparing", "Unpaid", "cashier"))
+        self.assertFalse(_can_cancel_order("Ready", "Paid", "admin"))
+        self.assertFalse(_can_cancel_order("Completed", "Unpaid", "admin"))
+        self.assertFalse(_can_cancel_order("Pending", "Unpaid", "kitchen"))
 
 
 if __name__ == "__main__":

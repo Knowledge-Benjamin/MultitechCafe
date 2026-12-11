@@ -4,7 +4,6 @@ import socket
 import threading
 import time
 import tkinter as tk
-import webbrowser
 from decimal import Decimal, InvalidOperation
 from tkinter import messagebox, simpledialog, ttk
 
@@ -82,6 +81,39 @@ def _tree_sort_key(value):
 
 def _count_label(count, noun):
     return "{} {}{}".format(count, noun, "" if count == 1 else "s")
+
+
+def _order_progress(status, role):
+    steps = ("Pending", "Preparing", "Ready", "Completed")
+    if status == "Cancelled":
+        return "Cancelled · No further steps", 0, "Order closed", False
+    if status not in steps:
+        return "Order status unavailable", 0, "Advance status", False
+    index = steps.index(status)
+    if status == "Completed":
+        return "Step 4 of 4 · Completed", 4, "Order completed", False
+    next_status = steps[index + 1]
+    if next_status == "Completed" and role == "kitchen":
+        return (
+            "Step 3 of 4 · Ready — next: Completion (cashier/admin)",
+            3,
+            "Waiting for cashier/admin",
+            False,
+        )
+    return (
+        "Step {} of 4 · {} — next: {}".format(index + 1, status, next_status),
+        index + 1,
+        "Move to {}".format(next_status),
+        role in ("admin", "cashier", "kitchen"),
+    )
+
+
+def _can_cancel_order(status, payment_status, role):
+    return (
+        role in ("admin", "cashier")
+        and status not in ("Completed", "Cancelled")
+        and payment_status != "Paid"
+    )
 
 
 def _local_address():
@@ -345,7 +377,7 @@ class CafeApp:
         ttk.Label(tab, text="Order fulfilment", style="Heading.TLabel").pack(anchor="w")
         ttk.Label(
             tab,
-            text="Move orders from pending to preparing, ready, then completed.",
+            text="Follow each order through the kitchen and hand it off when complete.",
             style="Muted.TLabel",
         ).pack(anchor="w", pady=(3, 12))
         filters = ttk.Frame(tab)
@@ -383,6 +415,15 @@ class CafeApp:
             (65, 130, 70, 145, 250, 100, 90, 110),
         )
         self.order_tree._wrapper.pack(fill="both", expand=True)
+        self.order_tree.bind("<<TreeviewSelect>>", lambda _event: self._update_order_progress())
+        self.order_progress_var = tk.StringVar(value="Select an order to see its next step.")
+        ttk.Label(tab, textvariable=self.order_progress_var, style="Heading.TLabel").pack(
+            anchor="w", pady=(12, 4)
+        )
+        self.order_progressbar = ttk.Progressbar(
+            tab, mode="determinate", maximum=4, value=0
+        )
+        self.order_progressbar.pack(fill="x")
         controls = ttk.Frame(tab)
         controls.pack(fill="x", pady=(12, 0))
         self.refresh_orders_button = ttk.Button(
@@ -390,14 +431,23 @@ class CafeApp:
         )
         self.refresh_orders_button.pack(side="left")
         self.advance_order_button = ttk.Button(
-            controls, text="Advance status", command=self._advance_selected_order
+            controls,
+            text="Move to next step",
+            command=self._advance_selected_order,
+            state="disabled",
         )
         self.advance_order_button.pack(side="left", padx=8)
         if self.user["role"] in ("admin", "cashier"):
             self.record_payment_button = ttk.Button(
                 controls, text="Record payment", command=self._record_selected_payment
             )
+            self.record_payment_button.configure(state="disabled")
             self.record_payment_button.pack(side="left")
+            self.cancel_order_button = ttk.Button(
+                controls, text="Cancel unpaid order", command=self._cancel_selected_order
+            )
+            self.cancel_order_button.configure(state="disabled")
+            self.cancel_order_button.pack(side="left", padx=8)
 
     def _build_menu_tab(self):
         tab = ttk.Frame(self.notebook, padding=16)
@@ -665,6 +715,7 @@ class CafeApp:
                 )
             )
         self._populate_tree(self.order_tree, rows)
+        self._update_order_progress()
 
     def _refresh_pos_menu(self):
         def populate(items):
@@ -769,7 +820,7 @@ class CafeApp:
             messagebox.showinfo("Order", "This order is already closed.")
             return
         self._run_async(
-            lambda: self.service.advance_order(order_id, self.user["role"]),
+            lambda: self.service.advance_order(order_id, self.user),
             lambda new_status: (
                 self._refresh_orders(),
                 self._set_status("Order #{} is {}.".format(order_id, new_status)),
@@ -778,6 +829,47 @@ class CafeApp:
             busy_controls=(self.advance_order_button,),
             busy_text="Updating…",
         )
+
+    def _update_order_progress(self):
+        if self.order_tree is None:
+            return
+        selected = self.order_tree.selection()
+        if not selected:
+            self.order_progress_var.set("Select an order to see its next step.")
+            self.order_progressbar.configure(value=0)
+            self.advance_order_button.configure(text="Move to next step", state="disabled")
+            if hasattr(self, "record_payment_button"):
+                self.record_payment_button.configure(state="disabled")
+            if hasattr(self, "cancel_order_button"):
+                self.cancel_order_button.configure(state="disabled")
+            return
+        values = self.order_tree.item(selected[0], "values")
+        status = values[5]
+        progress, value, button_text, can_advance = _order_progress(
+            status, self.user["role"]
+        )
+        self.order_progress_var.set(progress)
+        self.order_progressbar.configure(value=value)
+        self.advance_order_button.configure(
+            text=button_text,
+            state="normal" if can_advance else "disabled",
+        )
+        if hasattr(self, "record_payment_button"):
+            can_record_payment = (
+                values[6] != "Paid" and status != "Cancelled"
+                and self.user["role"] in ("admin", "cashier")
+            )
+            self.record_payment_button.configure(
+                state="normal" if can_record_payment else "disabled"
+            )
+        if hasattr(self, "cancel_order_button"):
+            self.cancel_order_button.configure(
+                state=(
+                    "normal"
+                    if _can_cancel_order(status, values[6], self.user["role"])
+                    else "disabled"
+                )
+            )
 
     def _record_selected_payment(self):
         order_id, _status = self._selected_order()
@@ -795,6 +887,15 @@ class CafeApp:
         if method not in PAYMENT_METHODS:
             messagebox.showwarning("Payment", "Choose cash, card, or other.")
             return
+        selected = self.order_tree.selection()
+        total = self.order_tree.item(selected[0], "values")[7]
+        if not messagebox.askyesno(
+            "Verify payment received",
+            "Confirm that UGX {} has been received in full for order #{} by {}. "
+            "Only record payment after verifying receipt.".format(total, order_id, method),
+            parent=self.root,
+        ):
+            return
 
         def done(amount):
             self._refresh_orders()
@@ -811,6 +912,40 @@ class CafeApp:
             "Recording payment…",
             busy_controls=(self.record_payment_button,),
             busy_text="Recording…",
+        )
+
+    def _cancel_selected_order(self):
+        order_id, _status = self._selected_order()
+        if order_id is None:
+            return
+        selected = self.order_tree.selection()
+        values = self.order_tree.item(selected[0], "values")
+        if not _can_cancel_order(values[5], values[6], self.user["role"]):
+            messagebox.showwarning(
+                "Order cannot be cancelled",
+                "Only active, unpaid orders can be cancelled here. Paid orders require "
+                "the cafe's separate refund process.",
+                parent=self.root,
+            )
+            return
+        if not messagebox.askyesno(
+            "Cancel unpaid order",
+            "Cancel order #{}? It will be removed from the active kitchen queue. "
+            "This cannot be undone.".format(order_id),
+            parent=self.root,
+        ):
+            return
+
+        def done(_result):
+            self._refresh_orders()
+            self._set_status("Order #{} was cancelled.".format(order_id))
+
+        self._run_async(
+            lambda: self.service.cancel_order(order_id, self.user),
+            done,
+            "Cancelling order…",
+            busy_controls=(self.cancel_order_button,),
+            busy_text="Cancelling…",
         )
 
     def _selected_order(self):

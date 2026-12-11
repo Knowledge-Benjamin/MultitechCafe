@@ -4,3 +4,5 @@ __pycache__/
 multitech_cafe.log
 multitech_cafe.log.*
 .venv/
+*.md
+*.pdf

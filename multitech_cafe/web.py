@@ -1,6 +1,7 @@
 import html
 import logging
 import re
+import secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from urllib.parse import parse_qs, urlsplit
@@ -102,6 +103,12 @@ h2 { margin: 9px 0 8px; font-size: 17px; line-height: 1.25; letter-spacing: -.02
 .notice, .error { margin-top: 14px; padding: 20px; line-height: 1.55; }
 .notice { background: #eff8f0; border-color: #d7edda; }
 .error { background: #fff2f0; border-color: #f2d8d5; }
+.order-progress { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px;
+  margin: 18px 0; }
+.order-step { padding: 10px 6px; border-top: 4px solid #dedee4; color: #77777c;
+  text-align: center; font-size: 12px; }
+.order-step.done { border-color: #248a3d; color: #248a3d; }
+.order-step.current { border-color: #007aff; color: #202124; font-weight: 700; }
 footer { padding: 22px 10px 8px; color: #77777c; text-align: center; font-size: 12px; line-height: 1.6; }
 @media (max-width: 620px) {
   body { padding: 10px 12px 104px; }
@@ -125,6 +132,8 @@ footer { padding: 22px 10px 8px; color: #77777c; text-align: center; font-size: 
   .cart-summary { font-size: 11px; }
   .cart-summary strong { font-size: 14px; }
   .primary { min-height: 46px; padding: 0 13px; font-size: 13px; }
+  .order-progress { gap: 3px; }
+  .order-step { padding: 8px 2px; font-size: 10px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; }
@@ -142,6 +151,77 @@ Multitech Business School, Kampala</footer>
 def _page(title, content):
     return _PAGE_TEMPLATE.replace("__PAGE_TITLE__", html.escape(title)).replace(
         "__PAGE_CONTENT__", content
+    )
+
+
+def _tracking_content(order, tracking_token):
+    steps = ("Pending", "Preparing", "Ready", "Completed")
+    status = order["status"]
+    if status == "cancelled":
+        progress = (
+            "<section class='error'><h2>Order cancelled</h2>"
+            "<p>Please speak with cafe staff if you need help.</p></section>"
+        )
+    else:
+        current = steps.index(status.title())
+        progress = "<div class='order-progress' aria-label='Order progress'>"
+        for index, label in enumerate(steps):
+            css_class = "done" if index < current else "current" if index == current else ""
+            progress += (
+                "<div class='order-step {}' aria-current='{}'>{}</div>".format(
+                    css_class,
+                    "step" if index == current else "false",
+                    label,
+                )
+            )
+        progress += "</div>"
+        if status != "completed":
+            progress += (
+                "<p class='muted'>Step {} of {} · {} step{} remaining.</p>".format(
+                    current + 1,
+                    len(steps),
+                    len(steps) - current - 1,
+                    "" if len(steps) - current - 1 == 1 else "s",
+                )
+            )
+    payment_message = (
+        "Payment confirmed by cafe staff."
+        if order["payment_status"] == "paid"
+        else "Payment has not been recorded. Please pay cafe staff at the counter."
+    )
+    refresh = (
+        "<script>setTimeout(()=>location.reload(),15000);</script>"
+        if status not in ("completed", "cancelled")
+        else ""
+    )
+    refresh_note = (
+        "<p class='muted'>This page refreshes automatically while your order is active. "
+        "You can also refresh it manually.</p>"
+        if status not in ("completed", "cancelled")
+        else ""
+    )
+    return (
+        "<header class='topbar'><div class='brand-mark'>M</div>"
+        "<div><div class='brand-name'>Multitech Cafe</div>"
+        "<div class='location muted'>Order tracking</div></div></header>"
+        "<section class='hero'><div class='eyebrow'>Order #{}</div>"
+        "<h1>{}</h1><p>{}</p></section>"
+        "<section class='details'><div><strong>Items</strong><p>{}</p></div>"
+        "<div><strong>Total</strong><p>UGX {:,}</p></div>"
+        "<div><strong>Payment</strong><p>{}</p></div></section>"
+        "{}{}<p><a href='/track?id={}&amp;token={}'>Refresh status</a></p>{}"
+    ).format(
+        order["id"],
+        html.escape(status.title()),
+        html.escape(order.get("customer_name") or "We’re preparing your order."),
+        html.escape(order["items_summary"]),
+        order["total"],
+        html.escape(payment_message),
+        progress,
+        refresh_note,
+        order["id"],
+        html.escape(tracking_token, quote=True),
+        refresh,
     )
 
 
@@ -181,7 +261,14 @@ class CafeRequestHandler(BaseHTTPRequestHandler):
     service = None
 
     def log_message(self, format_string, *args):
-        logger.info("QR web request: %s", format_string % args)
+        request = format_string % args
+        request = re.sub(
+            r"([?&]token=)[^&\s\"]+",
+            r"\1[redacted]",
+            request,
+            flags=re.IGNORECASE,
+        )
+        logger.info("QR web request: %s", request)
 
     def _send(self, status, body):
         encoded = body.encode("utf-8")
@@ -194,9 +281,49 @@ class CafeRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(encoded)
 
     def do_GET(self):
-        path = urlsplit(self.path).path
+        parsed_url = urlsplit(self.path)
+        path = parsed_url.path
         if path == "/health":
             self._send(200, _page("Online", "<section class='notice'>QR menu is online.</section>"))
+            return
+        if path == "/track":
+            try:
+                query = parse_qs(
+                    parsed_url.query, keep_blank_values=True, max_num_fields=4
+                )
+            except ValueError:
+                self._send(404, _page("Order not found", "<section>Order not found.</section>"))
+                return
+            order_ids = query.get("id", [])
+            tokens = query.get("token", [])
+            if (
+                len(order_ids) != 1
+                or len(tokens) != 1
+                or not order_ids[0].isdigit()
+                or len(order_ids[0]) > 18
+            ):
+                self._send(404, _page("Order not found", "<section>Order not found.</section>"))
+                return
+            try:
+                order = self.service.get_customer_order(int(order_ids[0]), tokens[0])
+            except Exception:
+                logger.exception("Could not load a customer order status.")
+                self._send(
+                    503,
+                    _page(
+                        "Status unavailable",
+                        "<section class='error'>Order status is temporarily unavailable. "
+                        "Please try again shortly.</section>",
+                    ),
+                )
+                return
+            if order is None:
+                self._send(404, _page("Order not found", "<section>Order not found.</section>"))
+                return
+            self._send(
+                200,
+                _page("Track order", _tracking_content(order, tokens[0])),
+            )
             return
         if path != "/":
             self._send(404, _page("Not found", "<section>Page not found.</section>"))
@@ -270,6 +397,7 @@ class CafeRequestHandler(BaseHTTPRequestHandler):
                     "<h1>Order from the cafe</h1><p>Choose your favourites and we’ll prepare "
                     "your order fresh.</p></section>"
                     "<form id='order-form' method='post' action='/orders'>"
+                    "<input type='hidden' name='request_key' value='__REQUEST_KEY__'>"
                     "<section class='details'><div><label for='customer'>Your name "
                     "<span class='muted'>(optional)</span></label>"
                     "<input id='customer' name='customer_name' maxlength='120' "
@@ -334,9 +462,10 @@ class CafeRequestHandler(BaseHTTPRequestHandler):
                     "__CATEGORY_OPTIONS__": "".join(options),
                     "__ITEM_COUNT__": str(len(items)),
                     "__MENU_CARDS__": "".join(cards),
+                    "__REQUEST_KEY__": secrets.token_urlsafe(24),
                 }
                 content = re.sub(
-                    r"__(?:CATEGORY_OPTIONS|ITEM_COUNT|MENU_CARDS)__",
+                    r"__(?:CATEGORY_OPTIONS|ITEM_COUNT|MENU_CARDS|REQUEST_KEY)__",
                     lambda match: replacements[match.group(0)],
                     content,
                 )
@@ -365,23 +494,31 @@ class CafeRequestHandler(BaseHTTPRequestHandler):
             lines = []
             for key, values in form.items():
                 if key.startswith("item_"):
+                    if len(values) != 1:
+                        raise ValueError("An item quantity was submitted more than once.")
                     item_id = int(key[5:])
                     quantity = int(values[0])
+                    if quantity < 0:
+                        raise ValueError("Item quantities cannot be negative.")
                     if quantity > 0:
                         lines.append((item_id, quantity))
             if not lines:
                 raise ValueError("Add at least one item to the order.")
-            order_id = self.service.create_order(
+            request_keys = form.get("request_key", [])
+            if len(request_keys) != 1:
+                raise ValueError("Refresh the menu and submit your order again.")
+            order_id, tracking_token = self.service.create_customer_order(
                 lines,
-                source="qr",
                 customer_name=form.get("customer_name", [""])[0],
                 table_label=form.get("table_label", [""])[0],
+                request_key=request_keys[0],
             )
             content = (
                 "<section class='notice'><h2>Order received</h2><p>Your order number is "
                 "<strong>#{}</strong>.</p><p>Please pay at the counter when requested.</p>"
-                "</section>"
-            ).format(order_id)
+                "<p><a href='/track?id={}&amp;token={}'>Track your order and payment status</a>. "
+                "Keep this link private.</p></section>"
+            ).format(order_id, order_id, html.escape(tracking_token, quote=True))
             self._send(201, _page("Order received", content))
         except (ValueError, UnicodeDecodeError) as exc:
             content = "<section class='error'><h2>Check your order</h2><p>{}</p>"

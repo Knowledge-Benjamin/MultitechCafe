@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS cafe_orders (
     source TEXT NOT NULL CHECK (source IN ('pos', 'qr')),
     customer_name TEXT NOT NULL DEFAULT '',
     table_label TEXT NOT NULL DEFAULT '',
+    tracking_token_hash TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -116,8 +117,15 @@ class PostgresDatabase:
                     "ALTER TABLE menu_items ADD COLUMN IF NOT EXISTS seed_key TEXT"
                 )
                 cursor.execute(
+                    "ALTER TABLE cafe_orders ADD COLUMN IF NOT EXISTS tracking_token_hash TEXT"
+                )
+                cursor.execute(
                     "CREATE UNIQUE INDEX IF NOT EXISTS menu_items_seed_key_idx "
                     "ON menu_items (seed_key) WHERE seed_key IS NOT NULL"
+                )
+                cursor.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS cafe_orders_tracking_token_hash_idx "
+                    "ON cafe_orders (tracking_token_hash)"
                 )
                 rows = [
                     (
